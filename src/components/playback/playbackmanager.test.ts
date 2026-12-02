@@ -1,0 +1,157 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { PlaybackManager } from './playbackmanager';
+
+const mocks = vi.hoisted(() => ({
+    playbackInfo: vi.fn(),
+    apiClient: {
+        getEndpointInfo: async () => ({}),
+        getSavedEndpointInfo: () => ({ IsInNetwork: true }),
+        getCurrentUserId: () => 'user',
+        serverId: () => 'server',
+        deviceId: () => 'device',
+        accessToken: () => 'test-token',
+        getUrl: (path: string) => `https://server.test/${path}`
+    }
+}));
+
+vi.mock('@jellyfin/sdk/lib/utils/api/media-info-api', () => ({
+    getMediaInfoApi: () => ({ getPostedPlaybackInfo: mocks.playbackInfo })
+}));
+vi.mock('lib/jellyfin-apiclient', () => ({
+    ServerConnections: {
+        getApiClient: () => mocks.apiClient,
+        getApi: () => ({
+            getUri: mocks.apiClient.getUrl,
+            deviceInfo: { id: 'device' },
+            accessToken: 'test-token'
+        })
+    }
+}));
+vi.mock('../../scripts/settings/appSettings', () => ({
+    default: {
+        maxStreamingBitrate: () => 192000,
+        alwaysBurnInSubtitleWhenTranscoding: () => false
+    }
+}));
+vi.mock('../itemHelper', () => ({ default: { isLocalItem: () => false } }));
+vi.mock('../apphost', () => ({ appHost: { supports: () => false } }));
+vi.mock('../pluginManager', () => ({ pluginManager: { ofType: () => [] } }));
+vi.mock('../../scripts/datetime', () => ({ default: {} }));
+vi.mock('../../scripts/settings/userSettings', () => ({}));
+vi.mock('../../lib/globalize', () => ({ default: { translate: (key: string) => key } }));
+vi.mock('../loading/loading', () => ({ default: {} }));
+vi.mock('../alert', () => ({ default: vi.fn() }));
+vi.mock('lib/jellyfin-apiclient/utils/getItems', () => ({ getItems: vi.fn() }));
+vi.mock('lib/jellyfin-apiclient/utils/backdropImage', () => ({
+    getItemBackdropImageUrl: () => undefined
+}));
+vi.mock('apps/legacy/features/playback/utils/mediaSegmentManager', () => ({
+    bindMediaSegmentManager: vi.fn()
+}));
+vi.mock('apps/legacy/features/playback/utils/mediaSessionSubscriber', () => ({
+    bindMediaSessionSubscriber: vi.fn()
+}));
+vi.mock('./skipsegment.ts', () => ({ bindSkipSegment: vi.fn() }));
+vi.mock('utils/bitrateTest', () => ({}));
+
+describe('PlaybackManager: server-owned audio seek timeline', () => {
+    const startPositionTicks = 750000000;
+    const deviceProfile = {
+        TranscodingProfiles: [{ Type: 'Audio', Context: 'Streaming', Container: 'mp3' }],
+        DirectPlayProfiles: [],
+        CodecProfiles: []
+    };
+    let manager: PlaybackManager;
+    let player: {
+        isLocalPlayer: boolean;
+        canPlayMediaType: ReturnType<typeof vi.fn>;
+        getDeviceProfile: ReturnType<typeof vi.fn>;
+        useServerPlaybackInfoForAudio: boolean;
+    };
+
+    const item = () => ({
+        Id: 'track', ServerId: 'server', MediaType: 'Audio', Name: 'Track',
+        RunTimeTicks: 1800000000,
+        PresetMediaSource: {
+            Id: 'track', StreamUrl: 'https://server.test/Audio/track/universal',
+            MediaStreams: [], RunTimeTicks: 1800000000
+        }
+    });
+    const source = () => ({
+        Id: 'track', Container: 'flac', MediaStreams: [],
+        SupportsTranscoding: true, TranscodingContainer: 'mp3',
+        TranscodingSubProtocol: 'http',
+        TranscodingUrl: 'Audio/track/stream.mp3?StartTimeTicks=750000000'
+    });
+
+    beforeEach(() => {
+        mocks.playbackInfo.mockReset();
+        mocks.playbackInfo.mockResolvedValue({ data: { MediaSources: [source()] } });
+        player = {
+            isLocalPlayer: true,
+            canPlayMediaType: vi.fn().mockReturnValue(true),
+            getDeviceProfile: vi.fn().mockResolvedValue(deviceProfile),
+            useServerPlaybackInfoForAudio: false
+        };
+        manager = new PlaybackManager();
+        // Use the public player enumeration seam, without populating private state.
+        vi.spyOn(manager, 'getPlayers').mockReturnValue([player]);
+    });
+
+    it('requests server PlaybackInfo at a positive source position despite an opaque preset', async () => {
+        const result = await manager.getPlaybackInfo(item(), { startPositionTicks });
+
+        expect(mocks.playbackInfo).toHaveBeenCalledExactlyOnceWith({
+            itemId: 'track',
+            playbackInfoDto: expect.objectContaining({
+                StartTimeTicks: startPositionTicks, UserId: 'user',
+                IsPlayback: true, DeviceProfile: deviceProfile
+            })
+        });
+        expect(result.url).toBe('https://server.test/Audio/track/stream.mp3?StartTimeTicks=750000000');
+        expect(result.playerStartPositionTicks).toBe(0);
+        expect(result.transcodingOffsetTicks).toBe(startPositionTicks);
+    });
+
+    it('also requests server PlaybackInfo without a preset rather than using universal audio', async () => {
+        const track = { ...item(), PresetMediaSource: undefined };
+        await manager.getPlaybackInfo(track, { startPositionTicks });
+        expect(mocks.playbackInfo).toHaveBeenCalledTimes(1);
+    });
+
+    it('honors the player server-PlaybackInfo flag even at source position zero', async () => {
+        player.useServerPlaybackInfoForAudio = true;
+        const result = await manager.getPlaybackInfo(item(), { startPositionTicks: 0 });
+        expect(mocks.playbackInfo).toHaveBeenCalledTimes(1);
+        expect(result.playerStartPositionTicks).toBe(0);
+        expect(result.transcodingOffsetTicks).toBe(0);
+    });
+
+    it('retains universal audio at position zero when the player does not require server PlaybackInfo', async () => {
+        const result = await manager.getPlaybackInfo(item(), { startPositionTicks: 0 });
+        expect(mocks.playbackInfo).not.toHaveBeenCalled();
+        expect(result.url).toBe('https://server.test/Audio/track/universal');
+        expect(result.playerStartPositionTicks).toBe(0);
+        expect(result.transcodingOffsetTicks || 0).toBe(0);
+    });
+
+    it('propagates a failed seek lookup instead of falling back to the opaque preset', async () => {
+        const error = new Error('PlaybackInfo unavailable');
+        mocks.playbackInfo.mockRejectedValue(error);
+        await expect(manager.getPlaybackInfo(item(), { startPositionTicks })).rejects.toBe(error);
+    });
+
+    it.each([
+        ['HLS', { TranscodingSubProtocol: 'hls', TranscodingUrl: 'Audio/track/main.m3u8' }, 'Transcode'],
+        ['copy-timestamp HTTP', { TranscodingUrl: 'Audio/track/stream.mp3?copytimestamps=true' }, 'Transcode'],
+        ['direct stream', { SupportsDirectStream: true }, 'DirectStream'],
+        ['direct play', { SupportsDirectPlay: true }, 'DirectPlay']
+    ])('preserves source-position playback for %s', async (_name, overrides, playMethod) => {
+        mocks.playbackInfo.mockResolvedValue({ data: { MediaSources: [{ ...source(), ...overrides }] } });
+        const result = await manager.getPlaybackInfo(item(), { startPositionTicks });
+        expect(result.playMethod).toBe(playMethod);
+        expect(result.playerStartPositionTicks).toBe(startPositionTicks);
+        expect(result.transcodingOffsetTicks || 0).toBe(0);
+    });
+});

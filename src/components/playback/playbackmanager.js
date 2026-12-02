@@ -416,7 +416,11 @@ function setStreamUrls(items, deviceProfile, maxBitrate, apiClient, startPositio
 }
 
 async function getPlaybackInfo(player, apiClient, item, deviceProfile, mediaSourceId, liveStreamId, options) {
-    if (!itemHelper.isLocalItem(item) && item.MediaType === 'Audio' && !player.useServerPlaybackInfoForAudio) {
+    // A restarted audio stream needs the server's delivery decision and timeline.
+    const useServerAudioPlaybackInfo = !itemHelper.isLocalItem(item)
+        && item.MediaType === 'Audio'
+        && (player.useServerPlaybackInfoForAudio || options.startPosition > 0);
+    if (!itemHelper.isLocalItem(item) && item.MediaType === 'Audio' && !useServerAudioPlaybackInfo) {
         return {
             MediaSources: [
                 {
@@ -428,7 +432,7 @@ async function getPlaybackInfo(player, apiClient, item, deviceProfile, mediaSour
         };
     }
 
-    if (item.PresetMediaSource) {
+    if (item.PresetMediaSource && !useServerAudioPlaybackInfo) {
         return {
             MediaSources: [item.PresetMediaSource]
         };
@@ -1701,8 +1705,9 @@ export class PlaybackManager {
         }
 
         function changeStream(player, ticks, params) {
-            if (canPlayerSeek(player) && params == null) {
-                player.currentTime(parseInt(ticks / 10000, 10));
+            const offsetTicks = getPlayerData(player).streamInfo.transcodingOffsetTicks || 0;
+            if (canPlayerSeek(player) && params == null && ticks >= offsetTicks) {
+                player.currentTime(parseInt((ticks - offsetTicks) / 10000, 10));
                 return;
             }
 
@@ -2873,7 +2878,7 @@ export class PlaybackManager {
             let mediaUrl;
             let contentType;
             let transcodingOffsetTicks = 0;
-            const playerStartPositionTicks = startPosition;
+            let playerStartPositionTicks = startPosition;
             const liveStreamId = mediaSource.LiveStreamId;
 
             let playMethod = 'Transcode';
@@ -2930,6 +2935,7 @@ export class PlaybackManager {
 
                         if (mediaUrl.toLowerCase().indexOf('copytimestamps=true') === -1) {
                             transcodingOffsetTicks = startPosition || 0;
+                            playerStartPositionTicks = 0;
                         }
                     }
                 }
