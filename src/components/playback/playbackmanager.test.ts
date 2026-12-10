@@ -120,6 +120,38 @@ describe('PlaybackManager: server-owned audio seek timeline', () => {
         expect(mocks.playbackInfo).toHaveBeenCalledTimes(1);
     });
 
+    it.each([
+        ['one second', 10000000, 'mp3'],
+        ['75 seconds', 750000000, 'aac'],
+        ['one hour', 36000000000, 'mp3'],
+        ['six hours', 216000000000, 'aac'],
+        ['one second before the end', 863990000000, 'mp3']
+    ] as const)('starts progressive HTTP audio at player zero at %s (%s ticks, %s)', async (_name, requestedTicks, container) => {
+        const runTimeTicks = 864000000000;
+        const track = item();
+        track.RunTimeTicks = runTimeTicks;
+        track.PresetMediaSource.RunTimeTicks = runTimeTicks;
+        const transcodingUrl = `Audio/track/stream.${container}?StartTimeTicks=${requestedTicks}`;
+        mocks.playbackInfo.mockResolvedValue({ data: { MediaSources: [{
+            ...source(),
+            RunTimeTicks: runTimeTicks,
+            TranscodingContainer: container,
+            TranscodingUrl: transcodingUrl
+        }] } });
+
+        const result = await manager.getPlaybackInfo(track, { startPositionTicks: requestedTicks });
+
+        expect(mocks.playbackInfo).toHaveBeenCalledExactlyOnceWith({
+            itemId: 'track',
+            playbackInfoDto: expect.objectContaining({ StartTimeTicks: requestedTicks })
+        });
+        expect(result.playMethod).toBe('Transcode');
+        expect(result.url).toBe(`https://server.test/${transcodingUrl}`);
+        expect(new URL(result.url).searchParams.getAll('StartTimeTicks')).toEqual([String(requestedTicks)]);
+        expect(result.playerStartPositionTicks).toBe(0);
+        expect(result.transcodingOffsetTicks).toBe(requestedTicks);
+    });
+
     it('honors the player server-PlaybackInfo flag even at source position zero', async () => {
         player.useServerPlaybackInfoForAudio = true;
         const result = await manager.getPlaybackInfo(item(), { startPositionTicks: 0 });
@@ -153,5 +185,34 @@ describe('PlaybackManager: server-owned audio seek timeline', () => {
         expect(result.playMethod).toBe(playMethod);
         expect(result.playerStartPositionTicks).toBe(startPositionTicks);
         expect(result.transcodingOffsetTicks || 0).toBe(0);
+    });
+
+    it.each([
+        ['HLS', { TranscodingSubProtocol: 'hls', TranscodingUrl: 'Audio/track/main.m3u8?StartTimeTicks=216000000000' }, 'Transcode'],
+        ['copy-timestamp HTTP', { TranscodingUrl: 'Audio/track/stream.mp3?StartTimeTicks=216000000000&copytimestamps=true' }, 'Transcode'],
+        ['direct stream', { SupportsDirectStream: true }, 'DirectStream'],
+        ['direct play', { SupportsDirectPlay: true }, 'DirectPlay']
+    ])('preserves the six-hour source-position timeline for %s', async (_name, overrides, playMethod) => {
+        const requestedTicks = 216000000000;
+        const runTimeTicks = 864000000000;
+        const track = item();
+        track.RunTimeTicks = runTimeTicks;
+        track.PresetMediaSource.RunTimeTicks = runTimeTicks;
+        mocks.playbackInfo.mockResolvedValue({ data: { MediaSources: [{
+            ...source(),
+            RunTimeTicks: runTimeTicks,
+            TranscodingUrl: `Audio/track/stream.mp3?StartTimeTicks=${requestedTicks}`,
+            ...overrides
+        }] } });
+
+        const result = await manager.getPlaybackInfo(track, { startPositionTicks: requestedTicks });
+
+        expect(mocks.playbackInfo).toHaveBeenCalledExactlyOnceWith({
+            itemId: 'track',
+            playbackInfoDto: expect.objectContaining({ StartTimeTicks: requestedTicks })
+        });
+        expect(result.playMethod).toBe(playMethod);
+        expect(result.playerStartPositionTicks).toBe(requestedTicks);
+        expect(result.transcodingOffsetTicks).toBe(0);
     });
 });
