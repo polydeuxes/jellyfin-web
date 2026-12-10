@@ -152,6 +152,52 @@ describe('PlaybackManager: server-owned audio seek timeline', () => {
         expect(result.transcodingOffsetTicks).toBe(requestedTicks);
     });
 
+    it.each([750000000, 216000000000])('retains the server-owned timeline for native audio adapters at %s ticks', async requestedTicks => {
+        player.useServerPlaybackInfoForAudio = true;
+        const track = item();
+        track.RunTimeTicks = 864000000000;
+        track.PresetMediaSource.RunTimeTicks = track.RunTimeTicks;
+        const transcodingUrl = `Audio/track/stream.mp3?StartTimeTicks=${requestedTicks}`;
+        mocks.playbackInfo.mockResolvedValue({ data: { MediaSources: [{
+            ...source(), RunTimeTicks: track.RunTimeTicks, TranscodingUrl: transcodingUrl
+        }] } });
+
+        const result = await manager.getPlaybackInfo(track, { startPositionTicks: requestedTicks });
+
+        expect(mocks.playbackInfo).toHaveBeenCalledExactlyOnceWith({
+            itemId: 'track',
+            playbackInfoDto: expect.objectContaining({ StartTimeTicks: requestedTicks })
+        });
+        expect(result.url).toBe(`https://server.test/${transcodingUrl}`);
+        expect(result.playerStartPositionTicks).toBe(0);
+        expect(result.transcodingOffsetTicks).toBe(requestedTicks);
+    });
+
+    it.each([
+        ['zero-based HTTP', 'http', 'Videos/track/stream.mp4?StartTimeTicks=750000000', 0, startPositionTicks],
+        ['HLS', 'hls', 'Videos/track/main.m3u8?StartTimeTicks=750000000', startPositionTicks, 0],
+        ['timestamp-preserving HTTP', 'http', 'Videos/track/stream.mp4?StartTimeTicks=750000000&copytimestamps=true', startPositionTicks, 0]
+    ] as const)('preserves the declared video timeline for %s in the shared stream builder', async (_name, protocol, url, playerStart, offset) => {
+        const track = { ...item(), MediaType: 'Video', PresetMediaSource: undefined };
+        player.getDeviceProfile.mockResolvedValue({
+            ...deviceProfile,
+            TranscodingProfiles: [{ Type: 'Video', Context: 'Streaming', Protocol: protocol,
+                Container: protocol === 'hls' ? 'ts' : 'mp4', VideoCodec: 'h264', AudioCodec: 'aac' }]
+        });
+        mocks.playbackInfo.mockResolvedValue({ data: { MediaSources: [{
+            Id: 'track', Container: 'mkv', MediaStreams: [], SupportsTranscoding: true,
+            TranscodingContainer: protocol === 'hls' ? 'ts' : 'mp4',
+            TranscodingSubProtocol: protocol, TranscodingUrl: url
+        }] } });
+
+        const result = await manager.getPlaybackInfo(track, { startPositionTicks });
+
+        expect(result.playMethod).toBe('Transcode');
+        expect(result.url).toBe(`https://server.test/${url}`);
+        expect(result.playerStartPositionTicks).toBe(playerStart);
+        expect(result.transcodingOffsetTicks).toBe(offset);
+    });
+
     it('honors the player server-PlaybackInfo flag even at source position zero', async () => {
         player.useServerPlaybackInfoForAudio = true;
         const result = await manager.getPlaybackInfo(item(), { startPositionTicks: 0 });
