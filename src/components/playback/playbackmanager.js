@@ -2757,7 +2757,6 @@ export class PlaybackManager {
             let mediaUrl;
             let contentType;
             let transcodingOffsetTicks = 0;
-            const playerStartPositionTicks = startPosition;
             const liveStreamId = mediaSource.LiveStreamId;
 
             let playMethod = 'Transcode';
@@ -2809,7 +2808,8 @@ export class PlaybackManager {
                 mimeType: contentType,
                 transcodingOffsetTicks: transcodingOffsetTicks,
                 playMethod: playMethod,
-                playerStartPositionTicks: playerStartPositionTicks,
+                // Progressive audio already starts at the server offset.
+                playerStartPositionTicks: type === 'Audio' && transcodingOffsetTicks ? 0 : startPosition,
                 item: item,
                 mediaSource: mediaSource,
                 textTracks: getTextTracks(item, mediaSource),
