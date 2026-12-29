@@ -276,159 +276,9 @@ function getIntros(firstItem, apiClient, options) {
     });
 }
 
-function getAudioMaxValues(deviceProfile) {
-    // TODO - this could vary per codec and should be done on the server using the entire profile
-    let maxAudioSampleRate = null;
-    let maxAudioBitDepth = null;
-    let maxAudioBitrate = null;
-
-    deviceProfile.CodecProfiles.forEach(codecProfile => {
-        if (codecProfile.Type === 'Audio') {
-            (codecProfile.Conditions || []).forEach(condition => {
-                if (condition.Condition === 'LessThanEqual' && condition.Property === 'AudioBitDepth') {
-                    maxAudioBitDepth = condition.Value;
-                } else if (condition.Condition === 'LessThanEqual' && condition.Property === 'AudioSampleRate') {
-                    maxAudioSampleRate = condition.Value;
-                } else if (condition.Condition === 'LessThanEqual' && condition.Property === 'AudioBitrate') {
-                    maxAudioBitrate = condition.Value;
-                }
-            });
-        }
-    });
-
-    return {
-        maxAudioSampleRate: maxAudioSampleRate,
-        maxAudioBitDepth: maxAudioBitDepth,
-        maxAudioBitrate: maxAudioBitrate
-    };
-}
-
-let startingPlaySession = new Date().getTime();
-function getAudioStreamUrl(item, transcodingProfile, directPlayContainers, apiClient, startPosition, maxValues) {
-    const api = ServerConnections.getApi(item.ServerId);
-    const url = 'Audio/' + item.Id + '/universal';
-
-    startingPlaySession++;
-    return api.getUri(url, {
-        UserId: apiClient.getCurrentUserId(),
-        DeviceId: api.deviceInfo.id,
-        MaxStreamingBitrate: maxValues.maxAudioBitrate || maxValues.maxBitrate,
-        Container: directPlayContainers,
-        TranscodingContainer: transcodingProfile.Container || null,
-        TranscodingProtocol: transcodingProfile.Protocol || null,
-        AudioCodec: transcodingProfile.AudioCodec,
-        MaxAudioSampleRate: maxValues.maxAudioSampleRate,
-        MaxAudioBitDepth: maxValues.maxAudioBitDepth,
-        ApiKey: api.accessToken,
-        PlaySessionId: startingPlaySession,
-        StartTimeTicks: startPosition || 0,
-        EnableRedirection: true,
-        EnableRemoteMedia: appHost.supports(AppFeature.RemoteAudio),
-        EnableAudioVbrEncoding: transcodingProfile.EnableAudioVbrEncoding
-    });
-}
-
-function getAudioStreamUrlFromDeviceProfile(item, deviceProfile, maxBitrate, apiClient, startPosition) {
-    const transcodingProfile = deviceProfile.TranscodingProfiles.filter(function (p) {
-        return p.Type === 'Audio' && p.Context === 'Streaming';
-    })[0];
-
-    let directPlayContainers = '';
-
-    deviceProfile.DirectPlayProfiles.forEach(p => {
-        if (p.Type === 'Audio') {
-            if (directPlayContainers) {
-                directPlayContainers += ',' + p.Container;
-            } else {
-                directPlayContainers = p.Container;
-            }
-
-            if (p.AudioCodec) {
-                directPlayContainers += '|' + p.AudioCodec;
-            }
-        }
-    });
-
-    const maxValues = getAudioMaxValues(deviceProfile);
-
-    return getAudioStreamUrl(item, transcodingProfile, directPlayContainers, apiClient, startPosition, { maxBitrate, ...maxValues });
-}
-
-function getStreamUrls(items, deviceProfile, maxBitrate, apiClient, startPosition) {
-    const audioTranscodingProfile = deviceProfile.TranscodingProfiles.filter(function (p) {
-        return p.Type === 'Audio' && p.Context === 'Streaming';
-    })[0];
-
-    let audioDirectPlayContainers = '';
-
-    deviceProfile.DirectPlayProfiles.forEach(p => {
-        if (p.Type === 'Audio') {
-            if (audioDirectPlayContainers) {
-                audioDirectPlayContainers += ',' + p.Container;
-            } else {
-                audioDirectPlayContainers = p.Container;
-            }
-
-            if (p.AudioCodec) {
-                audioDirectPlayContainers += '|' + p.AudioCodec;
-            }
-        }
-    });
-
-    const maxValues = getAudioMaxValues(deviceProfile);
-
-    const streamUrls = [];
-
-    for (let i = 0, length = items.length; i < length; i++) {
-        const item = items[i];
-        let streamUrl;
-
-        if (item.MediaType === 'Audio' && !itemHelper.isLocalItem(item)) {
-            streamUrl = getAudioStreamUrl(item, audioTranscodingProfile, audioDirectPlayContainers, apiClient, startPosition, { maxBitrate, ...maxValues });
-        }
-
-        streamUrls.push(streamUrl || '');
-
-        if (i === 0) {
-            startPosition = 0;
-        }
-    }
-
-    return Promise.resolve(streamUrls);
-}
-
-function setStreamUrls(items, deviceProfile, maxBitrate, apiClient, startPosition) {
-    return getStreamUrls(items, deviceProfile, maxBitrate, apiClient, startPosition).then(function (streamUrls) {
-        for (let i = 0, length = items.length; i < length; i++) {
-            const item = items[i];
-            const streamUrl = streamUrls[i];
-
-            if (streamUrl) {
-                item.PresetMediaSource = {
-                    StreamUrl: streamUrl,
-                    Id: item.Id,
-                    MediaStreams: [],
-                    RunTimeTicks: item.RunTimeTicks
-                };
-            }
-        }
-    });
-}
-
 async function getPlaybackInfo(player, apiClient, item, deviceProfile, mediaSourceId, liveStreamId, options) {
-    if (!itemHelper.isLocalItem(item) && item.MediaType === 'Audio' && !player.useServerPlaybackInfoForAudio) {
-        return {
-            MediaSources: [
-                {
-                    StreamUrl: getAudioStreamUrlFromDeviceProfile(item, deviceProfile, options.maxBitrate, apiClient, options.startPosition),
-                    Id: item.Id,
-                    MediaStreams: [],
-                    RunTimeTicks: item.RunTimeTicks
-                }]
-        };
-    }
-
-    if (item.PresetMediaSource) {
+    const serverAudio = item.MediaType === 'Audio' && !itemHelper.isLocalItem(item);
+    if (item.PresetMediaSource && !serverAudio) {
         return {
             MediaSources: [item.PresetMediaSource]
         };
@@ -2513,18 +2363,16 @@ export class PlaybackManager {
             }, reject);
         }
 
-        function sendPlaybackListToPlayer(player, items, deviceProfile, apiClient, mediaSourceId, options) {
-            return setStreamUrls(items, deviceProfile, options.maxBitrate, apiClient, options.startPosition).then(function () {
-                loading.hide();
+        function sendPlaybackListToPlayer(player, items, mediaSourceId, options) {
+            loading.hide();
 
-                return player.play({
-                    items,
-                    startPositionTicks: options.startPosition || 0,
-                    mediaSourceId,
-                    audioStreamIndex: options.audioStreamIndex,
-                    subtitleStreamIndex: options.subtitleStreamIndex,
-                    startIndex: options.startIndex
-                });
+            return player.play({
+                items,
+                startPositionTicks: options.startPosition || 0,
+                mediaSourceId,
+                audioStreamIndex: options.audioStreamIndex,
+                subtitleStreamIndex: options.subtitleStreamIndex,
+                startIndex: options.startIndex
             });
         }
 
@@ -2701,6 +2549,10 @@ export class PlaybackManager {
 
             const apiClient = ServerConnections.getApiClient(item.ServerId);
             const isLiveTv = [BaseItemKind.TvChannel, BaseItemKind.LiveTvChannel].includes(item.Type);
+            // Safari needs the audio element to exist before we wait for stream negotiation.
+            if (!activePlayer && item.MediaType === 'Audio') {
+                player.prepareAudio?.();
+            }
             const getSourceItem = isLiveTv ? Promise.resolve(null) : apiClient.getItem(apiClient.getCurrentUserId(), mediaSourceId || item.Id);
 
             return Promise.all([promise, player.getDeviceProfile(item), apiClient.getCurrentUser(), getSourceItem]).then(function (responses) {
@@ -2735,7 +2587,7 @@ export class PlaybackManager {
                 };
 
                 if (player && !enableLocalPlaylistManagement(player)) {
-                    return sendPlaybackListToPlayer(player, playOptions.items, deviceProfile, apiClient, mediaSourceId, options);
+                    return sendPlaybackListToPlayer(player, playOptions.items, mediaSourceId, options);
                 }
 
                 // this reference was only needed by sendPlaybackListToPlayer
@@ -3343,21 +3195,12 @@ export class PlaybackManager {
                 return;
             }
 
-            const queueDirectToPlayer = player && !enableLocalPlaylistManagement(player);
-
-            if (queueDirectToPlayer) {
-                const apiClient = ServerConnections.getApiClient(items[0].ServerId);
-
-                player.getDeviceProfile(items[0]).then(function (profile) {
-                    setStreamUrls(items, profile, self.getMaxStreamingBitrate(player), apiClient, 0).then(function () {
-                        if (mode === 'next') {
-                            player.queueNext(items);
-                        } else {
-                            player.queue(items);
-                        }
-                    });
-                });
-
+            if (!enableLocalPlaylistManagement(player)) {
+                if (mode === 'next') {
+                    player.queueNext(items);
+                } else {
+                    player.queue(items);
+                }
                 return;
             }
 

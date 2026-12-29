@@ -8,6 +8,7 @@ import * as htmlMediaHelper from '../../components/htmlMediaHelper';
 import profileBuilder from '../../scripts/browserDeviceProfile';
 import { getIncludeCorsCredentials } from '../../scripts/settings/webSettings';
 import Events from '../../utils/events.ts';
+import { isHls } from '../../utils/mediaSource.ts';
 
 function getDefaultProfile() {
     return profileBuilder({});
@@ -50,31 +51,41 @@ function supportsFade() {
     return !browser.tv;
 }
 
-function enableHlsPlayer(url, item, mediaSource, mediaType) {
-    if (!htmlMediaHelper.enableHlsJsPlayer(mediaSource.RunTimeTicks, mediaType)) {
-        return Promise.reject();
+async function enableHlsPlayer(url, playMethod, mediaSource) {
+    if (!htmlMediaHelper.enableHlsJsPlayer(mediaSource.RunTimeTicks, 'Audio')) {
+        return false;
     }
 
-    if (url.indexOf('.m3u8') !== -1) {
-        return Promise.resolve();
+    if (/\.m3u8$/i.test(url.split(/[?#]/, 1)[0])) {
+        return true;
     }
 
-    // issue head request to get content type
-    return new Promise(function (resolve, reject) {
-        import('../../utils/fetch').then((fetchHelper) => {
-            fetchHelper.ajax({
-                url: url,
-                type: 'HEAD'
-            }).then(function (response) {
-                const contentType = (response.headers.get('Content-Type') || '').toLowerCase();
-                if (contentType === 'application/vnd.apple.mpegurl' || contentType === 'application/x-mpegurl') {
-                    resolve();
-                } else {
-                    reject();
-                }
-            }, reject);
-        });
-    });
+    // Only the selected delivery describes the stream. The input container
+    // can differ from the transcode, and direct play can have a fallback.
+    if (!mediaSource.StreamUrl) {
+        if (playMethod === 'Transcode' && mediaSource.TranscodingUrl && mediaSource.TranscodingSubProtocol) {
+            return isHls({ TranscodingSubProtocol: mediaSource.TranscodingSubProtocol });
+        }
+        if (playMethod !== 'Transcode' && mediaSource.Container) {
+            if (isHls({ Container: mediaSource.Container })) {
+                return true;
+            }
+            // Internet radio providers may default an unchecked station to MP3.
+            if (mediaSource.Protocol !== 'Http' || !mediaSource.IsInfiniteStream) {
+                return false;
+            }
+        }
+    }
+
+    // An extensionless external URL may only identify HLS by Content-Type.
+    try {
+        const { ajax } = await import('../../utils/fetch');
+        const response = await ajax({ url, type: 'HEAD' });
+        const type = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
+        return type === 'application/vnd.apple.mpegurl' || type === 'application/x-mpegurl';
+    } catch {
+        return false;
+    }
 }
 
 class HtmlAudioPlayer {
@@ -88,6 +99,10 @@ class HtmlAudioPlayer {
         // Let any players created by plugins take priority
         self.priority = 1;
 
+        self.prepareAudio = function () {
+            createMediaElement();
+        };
+
         self.play = function (options) {
             self._started = false;
             self._timeUpdated = false;
@@ -98,7 +113,7 @@ class HtmlAudioPlayer {
             return setCurrentSrc(elem, options);
         };
 
-        function setCurrentSrc(elem, options) {
+        async function setCurrentSrc(elem, options) {
             unBindEvents(elem);
             bindEvents(elem);
 
@@ -164,7 +179,7 @@ class HtmlAudioPlayer {
                 navigator.audioSession.type = 'playback';
             }
 
-            return enableHlsPlayer(val, options.item, options.mediaSource, 'Audio').then(async function () {
+            if (await enableHlsPlayer(val, options.playMethod, options.mediaSource)) {
                 const Hls = await htmlMediaHelper.requireHlsPlayer();
                 const includeCorsCredentials = await getIncludeCorsCredentials();
 
@@ -184,19 +199,19 @@ class HtmlAudioPlayer {
 
                     self._currentSrc = val;
                 });
-            }, async () => {
-                elem.autoplay = true;
+            }
 
-                const includeCorsCredentials = await getIncludeCorsCredentials();
-                if (includeCorsCredentials) {
-                    // Safari will not send cookies without this
-                    elem.crossOrigin = 'use-credentials';
-                }
+            elem.autoplay = true;
 
-                elem.src = val;
-                self._currentSrc = val;
-                return htmlMediaHelper.playWithPromise(elem, onError);
-            });
+            const includeCorsCredentials = await getIncludeCorsCredentials();
+            if (includeCorsCredentials) {
+                // Safari will not send cookies without this
+                elem.crossOrigin = 'use-credentials';
+            }
+
+            elem.src = val;
+            self._currentSrc = val;
+            return htmlMediaHelper.playWithPromise(elem, onError);
         }
 
         function bindEvents(elem) {
