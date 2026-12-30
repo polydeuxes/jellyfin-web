@@ -1712,9 +1712,9 @@ export class PlaybackManager {
             const lastMediaInfoQuery = getPlayerData(player).streamInfo.lastMediaInfoQuery;
 
             // A reporting ID from PlaybackInfo alone does not imply an active encoding.
-            const playSessionId = player.playSessionId
-                ? player.playSessionId()
-                : getParam('playSessionId', getPlayerData(player).streamInfo.url || '');
+            const playSessionId = player.playSessionId ?
+                player.playSessionId() :
+                getParam('playSessionId', getPlayerData(player).streamInfo.url || '');
 
             const currentItem = self.currentItem(player);
 
@@ -2809,7 +2809,7 @@ export class PlaybackManager {
             });
         }
 
-        self.getPlaybackInfo = function (item, options) {
+        self.getPlaybackInfo = async function (item, options) {
             options = options || {};
             const startPosition = options.startPositionTicks || 0;
             const mediaType = options.mediaType || item.MediaType;
@@ -2817,28 +2817,24 @@ export class PlaybackManager {
             const apiClient = ServerConnections.getApiClient(item.ServerId);
 
             // Call this just to ensure the value is recorded, it is needed with getSavedMaxStreamingBitrate
-            return apiClient.getEndpointInfo().then(function () {
-                const maxBitrate = getSavedMaxStreamingBitrate(ServerConnections.getApiClient(item.ServerId), mediaType);
+            await apiClient.getEndpointInfo();
+            const maxBitrate = getSavedMaxStreamingBitrate(ServerConnections.getApiClient(item.ServerId), mediaType);
+            const deviceProfile = await player.getDeviceProfile(item);
+            const mediaOptions = {
+                maxBitrate,
+                startPosition,
+                isPlayback: null,
+                audioStreamIndex: options.audioStreamIndex,
+                subtitleStreamIndex: options.subtitleStreamIndex,
+                startIndex: null,
+                enableDirectPlay: null,
+                enableDirectStream: null,
+                allowVideoStreamCopy: null,
+                allowAudioStreamCopy: null
+            };
 
-                return player.getDeviceProfile(item).then(function (deviceProfile) {
-                    const mediaOptions = {
-                        maxBitrate,
-                        startPosition,
-                        isPlayback: null,
-                        audioStreamIndex: options.audioStreamIndex,
-                        subtitleStreamIndex: options.subtitleStreamIndex,
-                        startIndex: null,
-                        enableDirectPlay: null,
-                        enableDirectStream: null,
-                        allowVideoStreamCopy: null,
-                        allowAudioStreamCopy: null
-                    };
-
-                    return getPlaybackMediaSource(player, apiClient, deviceProfile, item, options.mediaSourceId, mediaOptions).then(function ({ mediaSource, playSessionId }) {
-                        return createStreamInfo(apiClient, item.MediaType, item, mediaSource, startPosition, player, playSessionId);
-                    });
-                });
-            });
+            const { mediaSource, playSessionId } = await getPlaybackMediaSource(player, apiClient, deviceProfile, item, options.mediaSourceId, mediaOptions);
+            return createStreamInfo(apiClient, item.MediaType, item, mediaSource, startPosition, player, playSessionId);
         };
 
         self.getPlaybackMediaSources = function (item, options) {
@@ -2873,6 +2869,37 @@ export class PlaybackManager {
             });
         };
 
+        function getDirectStreamUrl(api, type, item, mediaSource, mediaSourceContainer) {
+            const directOptions = {
+                Static: true,
+                mediaSourceId: mediaSource.Id,
+                deviceId: api.deviceInfo.id,
+                ApiKey: api.accessToken
+            };
+
+            if (mediaSource.ETag) {
+                directOptions.Tag = mediaSource.ETag;
+            }
+
+            if (mediaSource.LiveStreamId) {
+                directOptions.LiveStreamId = mediaSource.LiveStreamId;
+            }
+
+            const prefix = type === 'Video' ? 'Videos' : 'Audio';
+            return api.getUri(prefix + '/' + item.Id + '/stream.' + mediaSourceContainer, directOptions);
+        }
+
+        function getTranscodingInfo(api, type, mediaSource, startPosition) {
+            const url = api.getUri(mediaSource.TranscodingUrl);
+            const isHls = mediaSource.TranscodingSubProtocol === 'hls';
+            const mimeType = isHls ?
+                'application/x-mpegURL' :
+                getMimeType(type.toLowerCase(), mediaSource.TranscodingContainer);
+            const useServerOffset = !isHls && !url.toLowerCase().includes('copytimestamps=true');
+
+            return { url, mimeType, offsetTicks: useServerOffset ? startPosition || 0 : 0 };
+        }
+
         function createStreamInfo(apiClient, type, item, mediaSource, startPosition, player, playSessionId) {
             const api = ServerConnections.getApi(item.ServerId);
             let mediaUrl;
@@ -2884,7 +2911,6 @@ export class PlaybackManager {
             let playMethod = 'Transcode';
 
             const mediaSourceContainer = (mediaSource.Container || '').toLowerCase();
-            let directOptions;
 
             if (mediaSource.MediaStreams && player.useFullSubtitleUrls) {
                 mediaSource.MediaStreams.forEach(stream => {
@@ -2906,37 +2932,13 @@ export class PlaybackManager {
                     mediaUrl = mediaSource.StreamUrl;
                     // Use the default playMethod value of Transcode
                 } else if (mediaSource.SupportsDirectPlay || mediaSource.SupportsDirectStream) {
-                    directOptions = {
-                        Static: true,
-                        mediaSourceId: mediaSource.Id,
-                        deviceId: api.deviceInfo.id,
-                        ApiKey: api.accessToken
-                    };
-
-                    if (mediaSource.ETag) {
-                        directOptions.Tag = mediaSource.ETag;
-                    }
-
-                    if (mediaSource.LiveStreamId) {
-                        directOptions.LiveStreamId = mediaSource.LiveStreamId;
-                    }
-
-                    const prefix = type === 'Video' ? 'Videos' : 'Audio';
-                    mediaUrl = api.getUri(prefix + '/' + item.Id + '/stream.' + mediaSourceContainer, directOptions);
-
+                    mediaUrl = getDirectStreamUrl(api, type, item, mediaSource, mediaSourceContainer);
                     playMethod = mediaSource.SupportsDirectPlay ? 'DirectPlay' : 'DirectStream';
                 } else if (mediaSource.SupportsTranscoding) {
-                    mediaUrl = api.getUri(mediaSource.TranscodingUrl);
-
-                    if (mediaSource.TranscodingSubProtocol === 'hls') {
-                        contentType = 'application/x-mpegURL';
-                    } else {
-                        contentType = getMimeType(type.toLowerCase(), mediaSource.TranscodingContainer);
-
-                        if (mediaUrl.toLowerCase().indexOf('copytimestamps=true') === -1) {
-                            transcodingOffsetTicks = startPosition || 0;
-                        }
-                    }
+                    const transcode = getTranscodingInfo(api, type, mediaSource, startPosition);
+                    mediaUrl = transcode.url;
+                    contentType = transcode.mimeType;
+                    transcodingOffsetTicks = transcode.offsetTicks;
                 }
             } else {
                 // All other media types
